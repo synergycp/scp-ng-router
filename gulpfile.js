@@ -1,9 +1,12 @@
 var
   gulp = require('gulp'),
-  $ = require('gulp-load-plugins')()
+  $ = require('gulp-load-plugins')(),
+  fancyLog = require('fancy-log'),
+  colors = require('ansi-colors'),
+  path = require('path'),
+  Transform = require('stream').Transform,
+  picomatch = require('picomatch')
   ;
-
-var isProduction = true;
 
 var paths = {
   scripts: 'src/',
@@ -11,24 +14,19 @@ var paths = {
 
 var source = {
   scripts: [
-    paths.scripts + 'core.module.js',
-
     // modules
     paths.scripts + '**/*.module.js',
     paths.scripts + '**/*.js'
   ],
-  templates: paths.scripts + '**/*.pug',
 };
 
 var build = {
   dir: './build',
   src: {
     js: 'src.min.js',
-    tpls: 'templates.js',
   },
   vendor: {
     js: 'vendor.min.js',
-    css: 'vendor.min.css',
   },
   dist: {
     js: 'dist.min.js',
@@ -39,78 +37,45 @@ var vendor = {
   source: require('./vendor.json'),
 };
 
-var cssnanoOpts = {};
-var pugOptions = {
-  basedir: './',
-};
-var tplCacheOptions = {
-  root: 'scp/router',
-  module: 'scp.router',
-};
-
 gulp.task('scripts', function () {
   return gulp
     .src(source.scripts)
-    .pipe($.jsvalidate())
-    .on('error', handleError)
+    .pipe(keepGlobOrder(source.scripts))
     .pipe($.concat(build.src.js))
-    .pipe($.ngAnnotate())
+    .pipe($.ngAnnotatePatched())
     .on('error', handleError)
     .pipe($.uglify({
-      preserveComments: 'some'
+      output: {comments: 'some'}
     }))
     .on('error', handleError)
     .pipe(gulp.dest(build.dir))
     ;
 });
 
-// Build the base script to start the application from vendor assets
+// Build the base script to start the application from vendor assets.
+// vendor.json lists the libraries' own .min.js builds: re-minifying their
+// sources with uglify-js 3 broke ui-router at runtime.
 gulp.task('vendor', function () {
   log('Copying base vendor assets..');
 
-  var jsFilter = $.filter('**/*.js', {
-    restore: true
-  });
-  var cssFilter = $.filter('**/*.css', {
-    restore: true
-  });
-
   return gulp
     .src(vendor.source)
+    .pipe(keepGlobOrder(vendor.source))
     .pipe($.expectFile(vendor.source))
-    .pipe(jsFilter)
     .pipe($.concat(build.vendor.js))
-    .pipe($.if(isProduction, $.uglify()))
-    .pipe(gulp.dest(build.dir))
-    .pipe(jsFilter.restore())
-    .pipe(cssFilter)
-    .pipe($.concat(build.vendor.css))
-    .pipe($.cssnano(cssnanoOpts))
-    .pipe(gulp.dest(build.dir))
-    .pipe(cssFilter.restore())
-    ;
-});
-
-gulp.task('templates', function () {
-  return gulp
-    .src(source.templates)
-    .pipe($.pug(pugOptions))
-    .on('error', handleError)
-    .pipe($.angularTemplatecache(tplCacheOptions))
-    .pipe($.if(isProduction, $.uglify({
-      preserveComments: 'some'
-    })))
     .pipe(gulp.dest(build.dir))
     ;
 });
 
 gulp.task('merge', function () {
+  var files = [
+    build.dir +'/'+build.vendor.js,
+    build.dir +'/'+build.src.js,
+  ];
+
   return gulp
-    .src([
-      build.dir +'/'+build.vendor.js,
-      build.dir +'/'+build.src.js,
-      build.dir +'/'+build.src.tpls,
-    ])
+    .src(files)
+    .pipe(keepGlobOrder(files))
     .pipe($.concat(build.dist.js))
     .pipe(gulp.dest('./'))
     ;
@@ -119,7 +84,6 @@ gulp.task('merge', function () {
 gulp.task('default', gulp.series([
   'scripts',
   'vendor',
-  'templates',
   'merge',
 ]));
 
@@ -130,5 +94,48 @@ function handleError(err) {
 
 // log to console using
 function log(msg) {
-  $.util.log($.util.colors.blue(msg));
+  fancyLog(colors.blue(msg));
+}
+
+/**
+ * gulp 5 no longer emits files in the order of the globs passed to gulp.src
+ * (gulp 4 did). The bundle relies on that order (*.module.js before the files
+ * that use those modules, vendor before app), so re-sort the stream by the
+ * first glob each file matches; within a glob, shallow files first, then by
+ * path, so builds are reproducible.
+ */
+function keepGlobOrder(globs) {
+  var matchers = globs
+    .filter(function (glob) { return glob[0] !== '!'; })
+    .map(function (glob) { return picomatch(glob.replace(/^\.\//, ''), {dot: true}); });
+  var files = [];
+
+  return new Transform({
+    objectMode: true,
+    transform: function (file, enc, done) {
+      files.push(file);
+      done();
+    },
+    flush: function (done) {
+      var stream = this;
+      files
+        .map(function (file) {
+          var relative = path.relative(file.cwd, file.path).split(path.sep).join('/');
+          var rank = matchers.findIndex(function (match) { return match(relative); });
+
+          return {
+            file: file,
+            rank: rank < 0 ? matchers.length : rank,
+            depth: relative.split('/').length,
+            relative: relative,
+          };
+        })
+        .sort(function (a, b) {
+          return a.rank - b.rank || a.depth - b.depth ||
+            (a.relative < b.relative ? -1 : a.relative > b.relative ? 1 : 0);
+        })
+        .forEach(function (item) { stream.push(item.file); });
+      done();
+    },
+  });
 }
